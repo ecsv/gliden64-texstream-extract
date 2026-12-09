@@ -1,12 +1,21 @@
 .. SPDX-License-Identifier: GPL-3.0-or-later
 .. SPDX-FileCopyrightText: Sven Eckelmann <sven@narfation.org>
 
-======================
+==========================
 gliden64_texstream_extract
-======================
+==========================
 
 gliden64_texstream_extract is a debugging tool used to extract the content of a
 GLideN64 texture stream cache and to show extra information about the content.
+
+BUILD
+=====
+
+gliden64_texstream_extract is written in Rust and can be built and installed
+using cargo::
+
+  $ cargo build --release
+  $ cargo install --locked --path .
 
 USAGE
 =====
@@ -17,7 +26,7 @@ result is a v7 tarball written to stdout.
 
 The output file can also be specified using ``--output``.
 
-Extra information about the content and errors are printed on stdout.::
+Extra information about the content and errors are printed on stderr.::
 
   $ gliden64_texstream_extract --input MUPEN64PLUS.hts -vv --bitmapv5 \
     --prefix MUPEN64PLUS | tar x
@@ -35,10 +44,9 @@ More information about the parameters can be requested using::
 CONTRIBUTING
 ============
 
-Patches can be sent to the author. Please follow the Linux CodingStyle. A quick
-check can be done using::
+Patches can be sent to the author. A quick check can be done using::
 
-  $ ./scripts/checkpatch.pl --strict --ignore LONG_LINE,NEW_TYPEDEFS,CAMELCASE \
-    -q $PATCH
-  $ make CC=cgcc
-  $ cppcheck --enable=all .
+  $ cargo fmt --check
+  $ cargo clippy --all-targets -- -D warnings
+  $ cargo test
+  $ reuse lint
