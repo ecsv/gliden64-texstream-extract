@@ -97,3 +97,99 @@ impl<W: Write> TarWriter<W> {
         Ok(self.out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(block: &[u8], offset: usize, len: usize) -> &[u8] {
+        &block[offset..offset + len]
+    }
+
+    #[test]
+    fn name_without_palette() {
+        assert_eq!(
+            entry_name(b"GAME", 0x0000_0000_0a1b_2c3d),
+            b"GAME#0A1B2C3D#3#0_all.bmp"
+        );
+        assert_eq!(entry_name(b"", 0), b"#00000000#3#0_all.bmp");
+    }
+
+    #[test]
+    fn name_with_palette() {
+        assert_eq!(
+            entry_name(b"GAME", 0xdead_beef_0102_0304),
+            b"GAME#01020304#3#0#DEADBEEF_ciByRGBA.bmp"
+        );
+    }
+
+    #[test]
+    fn header_fields() {
+        let block = header(b"file.bmp", 1234);
+
+        assert_eq!(field(&block, 0, 9), b"file.bmp\0");
+        assert_eq!(field(&block, MODE_OFFSET, 8), b"0000644\0");
+        assert_eq!(field(&block, UID_OFFSET, 8), b"0000000\0");
+        assert_eq!(field(&block, GID_OFFSET, 8), b"0000000\0");
+        assert_eq!(field(&block, SIZE_OFFSET, 12), b"00000002322\0");
+        assert_eq!(field(&block, MTIME_OFFSET, 12), b"00000000001\0");
+        assert_eq!(block[156], 0, "typeflag of a regular v7 file");
+        assert!(block[157..].iter().all(|&b| b == 0), "no ustar fields");
+    }
+
+    #[test]
+    fn header_checksum() {
+        let block = header(b"file.bmp", 1234);
+        let chksum = field(&block, CHKSUM_OFFSET, CHKSUM_LEN);
+        assert_eq!(&chksum[6..], b"\0 ");
+
+        let stored = u32::from_str_radix(std::str::from_utf8(&chksum[..6]).unwrap(), 8).unwrap();
+        let mut copy = block;
+        copy[CHKSUM_OFFSET..CHKSUM_OFFSET + CHKSUM_LEN].fill(b' ');
+        let calculated: u32 = copy.iter().map(|&b| u32::from(b)).sum();
+        assert_eq!(stored, calculated);
+    }
+
+    #[test]
+    fn header_max_size() {
+        let block = header(b"x", u32::MAX);
+        assert_eq!(field(&block, SIZE_OFFSET, 12), b"37777777777\0");
+    }
+
+    #[test]
+    fn header_name_is_truncated() {
+        let name = [b'a'; 150];
+        let block = header(&name, 0);
+        assert_eq!(field(&block, 0, 99), &name[..99]);
+        assert_eq!(block[99], 0);
+        assert_eq!(field(&block, MODE_OFFSET, 7), b"0000644");
+
+        let block = header(&name[..99], 0);
+        assert_eq!(field(&block, 0, 99), &name[..99]);
+        assert_eq!(block[99], 0);
+    }
+
+    #[test]
+    fn append_pads_to_block() {
+        let mut tar = TarWriter::new(Vec::new());
+        tar.append(b"a", &[1; 3]).unwrap();
+        tar.append(b"b", &[2; 512]).unwrap();
+        tar.append(b"c", &[]).unwrap();
+        let out = tar.finish().unwrap();
+
+        assert_eq!(out.len(), 512 * 7);
+        assert_eq!(out[0], b'a');
+        assert_eq!(&out[512..515], &[1, 1, 1]);
+        assert!(out[515..1024].iter().all(|&b| b == 0));
+        assert_eq!(out[1024], b'b');
+        assert!(out[1536..2048].iter().all(|&b| b == 2));
+        assert_eq!(out[2048], b'c');
+        assert!(out[2560..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn empty_archive() {
+        let out = TarWriter::new(Vec::new()).finish().unwrap();
+        assert_eq!(out, vec![0; 1024]);
+    }
+}

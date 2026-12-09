@@ -314,3 +314,366 @@ pub fn prepare(texture: &Texture<'_>, bitmapv5: bool) -> Result<Vec<u8>, Convert
 
     bmp(texture.width, texture.height, format, data, bitmapv5)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn convert(format: u32, src: &[u8]) -> Result<Vec<u8>, ConvertError> {
+        let mut out = Vec::new();
+        to_bgra(format, src, &mut out)?;
+        Ok(out)
+    }
+
+    fn u32_at(buf: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn u16_at(buf: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap())
+    }
+
+    #[test]
+    fn alloc_failure_is_an_error() {
+        assert_eq!(alloc(usize::MAX), Err(ConvertError::OutOfMemory));
+        assert!(alloc(16).unwrap().capacity() >= 16);
+    }
+
+    #[test]
+    fn content_length_per_format() {
+        assert_eq!(content_length(GR_RGBA8, 3, 5), Ok(60));
+        assert_eq!(content_length(GR_RGB, 3, 5), Ok(30));
+        assert_eq!(content_length(GR_RGBA4, 3, 5), Ok(30));
+        assert_eq!(content_length(GR_RGB5_A1, 3, 5), Ok(30));
+        assert_eq!(content_length(GR_RGBA8 | GR_TEXFMT_GZ, 3, 5), Ok(60));
+        assert_eq!(content_length(GR_RGBA8, 0, 5), Ok(0));
+    }
+
+    #[test]
+    fn content_length_does_not_overflow() {
+        assert_eq!(
+            content_length(GR_RGB, u32::MAX, 0x7fff_ffff),
+            Ok(u64::from(u32::MAX) * 0x7fff_ffff * 2)
+        );
+        assert_eq!(
+            content_length(GR_RGBA8, u32::MAX, u32::MAX),
+            Err(ConvertError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn content_length_unsupported() {
+        assert_eq!(
+            content_length(GR_BGRA, 1, 1),
+            Err(ConvertError::UnsupportedFormat(GR_BGRA))
+        );
+        assert_eq!(
+            content_length(0x1234 | GR_TEXFMT_GZ, 1, 1),
+            Err(ConvertError::UnsupportedFormat(0x8000_1234))
+        );
+    }
+
+    #[test]
+    fn r5g6b5() {
+        assert_eq!(r5g6b5_to_argb(0x0000), 0xff00_0000);
+        assert_eq!(r5g6b5_to_argb(0xffff), 0xffff_ffff);
+        assert_eq!(r5g6b5_to_argb(0xf800), 0xffff_0000);
+        assert_eq!(r5g6b5_to_argb(0x07e0), 0xff00_ff00);
+        assert_eq!(r5g6b5_to_argb(0x001f), 0xff00_00ff);
+        assert_eq!(r5g6b5_to_argb(0x8410), 0xff84_8284);
+    }
+
+    #[test]
+    fn r5g5b5a1() {
+        assert_eq!(r5g5b5a1_to_argb(0x0000), 0x0000_0000);
+        assert_eq!(r5g5b5a1_to_argb(0x0001), 0xff00_0000);
+        assert_eq!(r5g5b5a1_to_argb(0xffff), 0xffff_ffff);
+        assert_eq!(r5g5b5a1_to_argb(0xf800), 0x00ff_0000);
+        assert_eq!(r5g5b5a1_to_argb(0x07c0), 0x0000_ff00);
+        assert_eq!(r5g5b5a1_to_argb(0x003e), 0x0000_00ff);
+    }
+
+    #[test]
+    fn r4g4b4a4() {
+        assert_eq!(r4g4b4a4_to_argb(0x0000), 0x0000_0000);
+        assert_eq!(r4g4b4a4_to_argb(0xffff), 0xffff_ffff);
+        assert_eq!(r4g4b4a4_to_argb(0x1234), 0x4411_2233);
+    }
+
+    #[test]
+    fn to_bgra_byte_order() {
+        assert_eq!(
+            convert(GR_RGBA8, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            Ok(vec![3, 2, 1, 4, 7, 6, 5, 8])
+        );
+        assert_eq!(
+            convert(GR_RGBA4, &[0x34, 0x12]),
+            Ok(vec![0x33, 0x22, 0x11, 0x44])
+        );
+        assert_eq!(
+            convert(GR_RGB, &[0x00, 0xf8]),
+            Ok(vec![0x00, 0x00, 0xff, 0xff])
+        );
+        assert_eq!(
+            convert(GR_RGB5_A1, &[0x3f, 0x00]),
+            Ok(vec![0xff, 0x00, 0x00, 0xff])
+        );
+        assert_eq!(convert(GR_RGB, &[]), Ok(vec![]));
+        assert_eq!(
+            convert(GR_BGRA, &[0; 4]),
+            Err(ConvertError::UnsupportedFormat(GR_BGRA))
+        );
+    }
+
+    #[test]
+    fn bmp_v3_header() {
+        let data: Vec<u8> = (0..2 * 3 * 4).collect();
+        let bmp = bmp(2, 3, GR_RGBA8, &data, false).unwrap();
+
+        assert_eq!(bmp.len(), 54 + 24);
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(u32_at(&bmp, 2), 78); // file size
+        assert_eq!(u32_at(&bmp, 6), 0);
+        assert_eq!(u32_at(&bmp, 10), 54); // data offset
+        assert_eq!(u32_at(&bmp, 14), 40); // BITMAPINFOHEADER
+        assert_eq!(u32_at(&bmp, 18), 2);
+        assert_eq!(u32_at(&bmp, 22), 3);
+        assert_eq!(u16_at(&bmp, 26), 1);
+        assert_eq!(u16_at(&bmp, 28), 32);
+        assert_eq!(u32_at(&bmp, 30), 0); // BI_RGB
+        assert_eq!(u32_at(&bmp, 34), 24);
+        assert_eq!(u32_at(&bmp, 38), 2835);
+        assert_eq!(u32_at(&bmp, 42), 2835);
+        assert_eq!(u32_at(&bmp, 46), 0);
+        assert_eq!(u32_at(&bmp, 50), 0);
+    }
+
+    #[test]
+    fn bmp_v5_header() {
+        let bmp = bmp(1, 1, GR_RGBA8, &[1, 2, 3, 4], true).unwrap();
+
+        assert_eq!(bmp.len(), 138 + 4);
+        assert_eq!(u32_at(&bmp, 2), 142);
+        assert_eq!(u32_at(&bmp, 10), 138);
+        assert_eq!(u32_at(&bmp, 14), 124); // BITMAPV5HEADER
+        assert_eq!(u32_at(&bmp, 30), 3); // BI_BITFIELDS
+        assert_eq!(u32_at(&bmp, 54), 0x00ff_0000);
+        assert_eq!(u32_at(&bmp, 58), 0x0000_ff00);
+        assert_eq!(u32_at(&bmp, 62), 0x0000_00ff);
+        assert_eq!(u32_at(&bmp, 66), 0xff00_0000);
+        assert_eq!(&bmp[70..74], b"BGRs");
+        assert_eq!(u32_at(&bmp, 118), 0); // gamma blue
+        assert_eq!(u32_at(&bmp, 122), 4); // intent
+        assert_eq!(u32_at(&bmp, 134), 0); // reserved
+        assert_eq!(&bmp[138..], &[3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn bmp_is_bottom_up() {
+        let data = [
+            1, 1, 1, 1, 2, 2, 2, 2, // top line
+            3, 3, 3, 3, 4, 4, 4, 4, // bottom line
+        ];
+        let bmp = bmp(2, 2, GR_RGBA8, &data, false).unwrap();
+        assert_eq!(&bmp[54..62], &[3, 3, 3, 3, 4, 4, 4, 4]);
+        assert_eq!(&bmp[62..70], &[1, 1, 1, 1, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn bmp_16bit_is_bottom_up() {
+        let data = [
+            0x00, 0xf8, 0x1f, 0x00, 0xe0, 0x07, // top line: red, blue, green
+            0xff, 0xff, 0x00, 0x00, 0xff, 0xff, // bottom line: white, black, white
+        ];
+        let bmp = bmp(3, 2, GR_RGB, &data, false).unwrap();
+        assert_eq!(bmp.len(), 54 + 24);
+        assert_eq!(
+            &bmp[54..],
+            &[
+                0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, //
+                0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff,
+            ]
+        );
+    }
+
+    #[test]
+    fn bmp_needs_uncompressed_data() {
+        assert_eq!(
+            bmp(1, 1, GR_RGB | GR_TEXFMT_GZ, &[0, 0], false),
+            Err(ConvertError::UnsupportedFormat(GR_RGB | GR_TEXFMT_GZ))
+        );
+        assert_eq!(
+            bmp(1, 1, GR_BGRA, &[0; 4], false),
+            Err(ConvertError::UnsupportedFormat(GR_BGRA))
+        );
+    }
+
+    #[test]
+    fn bmp_empty_image() {
+        for (w, h) in [(0, 0), (0, 7), (7, 0), (u32::MAX, 0), (0, u32::MAX)] {
+            let bmp = bmp(w, h, GR_RGBA8, &[], false).unwrap();
+            assert_eq!(bmp.len(), 54);
+            assert_eq!(u32_at(&bmp, 18), w);
+            assert_eq!(u32_at(&bmp, 22), h);
+        }
+    }
+
+    #[test]
+    fn bmp_wrong_data_size() {
+        assert_eq!(
+            bmp(2, 2, GR_RGBA8, &[0; 12], false),
+            Err(ConvertError::SizeMismatch)
+        );
+    }
+
+    #[test]
+    fn decompress_ok() {
+        let data: Vec<u8> = (0..=255).collect();
+        assert_eq!(decompress(&zlib(&data), 256), Ok(data));
+        assert_eq!(decompress(&zlib(&[]), 0), Ok(vec![]));
+    }
+
+    #[test]
+    fn decompress_larger_than_chunk() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(decompress(&zlib(&data), data.len() as u64), Ok(data));
+    }
+
+    #[test]
+    fn decompress_ignores_trailing_data() {
+        let mut compressed = zlib(b"abcd");
+        compressed.extend_from_slice(b"trailing");
+        assert_eq!(decompress(&compressed, 4), Ok(b"abcd".to_vec()));
+    }
+
+    #[test]
+    fn decompress_wrong_size() {
+        let compressed = zlib(b"abcd");
+        assert_eq!(
+            decompress(&compressed, 5),
+            Err(ConvertError::DecompressedSize)
+        );
+        assert_eq!(
+            decompress(&compressed, 3),
+            Err(ConvertError::DecompressedSize)
+        );
+        assert_eq!(
+            decompress(&compressed, 0),
+            Err(ConvertError::DecompressedSize)
+        );
+    }
+
+    #[test]
+    fn decompress_stops_at_expected_size() {
+        // output beyond the expected size is an error, even if the stream is fine
+        let compressed = zlib(&vec![0u8; 4 * 1024 * 1024]);
+        assert_eq!(
+            decompress(&compressed, 16),
+            Err(ConvertError::DecompressedSize)
+        );
+    }
+
+    #[test]
+    fn decompress_broken() {
+        let compressed = zlib(b"abcdefgh");
+        assert_eq!(
+            decompress(&compressed[..compressed.len() - 6], 8),
+            Err(ConvertError::Decompress)
+        );
+        assert_eq!(decompress(b"not zlib", 8), Err(ConvertError::Decompress));
+        assert_eq!(decompress(&[], 8), Err(ConvertError::Decompress));
+    }
+
+    #[test]
+    fn prepare_uncompressed() {
+        let texture = Texture {
+            width: 1,
+            height: 2,
+            format: GR_RGBA8,
+            data: &[1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let bmp = prepare(&texture, false).unwrap();
+        assert_eq!(bmp.len(), 54 + 8);
+        assert_eq!(&bmp[54..], &[7, 6, 5, 8, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn prepare_compressed() {
+        let compressed = zlib(&[0x34, 0x12]);
+        let texture = Texture {
+            width: 1,
+            height: 1,
+            format: GR_RGBA4 | GR_TEXFMT_GZ,
+            data: &compressed,
+        };
+        let bmp = prepare(&texture, true).unwrap();
+        assert_eq!(&bmp[138..], &[0x33, 0x22, 0x11, 0x44]);
+    }
+
+    #[test]
+    fn prepare_size_mismatch() {
+        let texture = Texture {
+            width: 2,
+            height: 2,
+            format: GR_RGB,
+            data: &[0; 7],
+        };
+        assert_eq!(prepare(&texture, false), Err(ConvertError::SizeMismatch));
+    }
+
+    #[test]
+    fn prepare_unsupported() {
+        let texture = Texture {
+            width: 1,
+            height: 1,
+            format: GR_BGRA,
+            data: &[0; 4],
+        };
+        assert_eq!(
+            prepare(&texture, false),
+            Err(ConvertError::UnsupportedFormat(GR_BGRA))
+        );
+    }
+
+    #[test]
+    fn prepare_too_large_before_decompressing() {
+        // 16 bit image data still fits in 4 GiB, the BMP does not
+        let texture = Texture {
+            width: 32768,
+            height: 32768,
+            format: GR_RGB | GR_TEXFMT_GZ,
+            data: b"not zlib",
+        };
+        assert_eq!(prepare(&texture, false), Err(ConvertError::TooLarge));
+
+        let texture = Texture {
+            width: u32::MAX,
+            height: u32::MAX,
+            format: GR_RGBA8,
+            data: &[],
+        };
+        assert_eq!(prepare(&texture, false), Err(ConvertError::TooLarge));
+    }
+
+    #[test]
+    fn prepare_size_limit_depends_on_header() {
+        // 0x3fff_fff0 pixels: BMP v3 just fits, v5 does not
+        let texture = Texture {
+            width: 0x3fff_fff0,
+            height: 1,
+            format: GR_RGBA8,
+            data: &[],
+        };
+        assert_eq!(prepare(&texture, false), Err(ConvertError::SizeMismatch));
+        assert_eq!(prepare(&texture, true), Err(ConvertError::TooLarge));
+    }
+}

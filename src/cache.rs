@@ -301,3 +301,363 @@ impl<R: Read + Seek> CacheReader<R> {
         Ok(data)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn raw_header(size: u32) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&0x8000_8058u32.to_le_bytes());
+        raw.extend_from_slice(&0x1908u16.to_le_bytes());
+        raw.extend_from_slice(&0x1401u16.to_le_bytes());
+        raw.push(1);
+        raw.extend_from_slice(&size.to_le_bytes());
+        raw
+    }
+
+    /// Cache with one texture at offset 12 and the index behind it.
+    fn cache(data: &[u8]) -> Vec<u8> {
+        let mut input = 0x0010_0000u32.to_le_bytes().to_vec();
+        input.extend_from_slice(&0u64.to_le_bytes());
+        input.extend(raw_header(data.len() as u32));
+        input.extend_from_slice(data);
+
+        let storage_pos = input.len() as u64;
+        input[4..12].copy_from_slice(&storage_pos.to_le_bytes());
+        input.extend_from_slice(&1u32.to_le_bytes());
+        input.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        input.extend_from_slice(&12u64.to_le_bytes());
+        input
+    }
+
+    #[test]
+    fn read_cache() {
+        let input = cache(&[0xaa, 0xbb]);
+        let mut reader = CacheReader::new(Cursor::new(&input));
+        assert_eq!(reader.read_config().unwrap(), 0x0010_0000);
+
+        let mut index = reader.read_index().unwrap();
+        let entry = reader.next_entry(&mut index).unwrap().unwrap();
+        assert_eq!(
+            entry,
+            IndexEntry {
+                checksum: 0x0102_0304_0506_0708,
+                texpos: 12,
+            }
+        );
+
+        let header = reader.read_header(&entry).unwrap();
+        assert_eq!(
+            header,
+            EntryHeader {
+                checksum: 0x0102_0304_0506_0708,
+                width: 3,
+                height: 4,
+                format: 0x8000_8058,
+                texture_format: 0x1908,
+                pixel_type: 0x1401,
+                is_hires_tex: 1,
+                size: 2,
+            }
+        );
+        assert_eq!(reader.read_data(header.size).unwrap(), vec![0xaa, 0xbb]);
+
+        assert!(reader.next_entry(&mut index).unwrap().is_none());
+        assert!(reader.next_entry(&mut index).unwrap().is_none());
+    }
+
+    #[test]
+    fn index_is_read_after_each_texture() {
+        let mut input = 0u32.to_le_bytes().to_vec();
+        input.extend_from_slice(&12u64.to_le_bytes());
+        input.extend_from_slice(&2u32.to_le_bytes());
+        for (checksum, texpos) in [(1u64, 48u64), (2, 48)] {
+            input.extend_from_slice(&checksum.to_le_bytes());
+            input.extend_from_slice(&texpos.to_le_bytes());
+        }
+        input.extend(raw_header(1));
+        input.push(0x55);
+
+        let mut reader = CacheReader::new(Cursor::new(&input));
+        reader.read_config().unwrap();
+        let mut index = reader.read_index().unwrap();
+        for checksum in [1, 2] {
+            let entry = reader.next_entry(&mut index).unwrap().unwrap();
+            assert_eq!(entry.checksum, checksum);
+            let header = reader.read_header(&entry).unwrap();
+            assert_eq!(reader.read_data(header.size).unwrap(), vec![0x55]);
+        }
+        assert!(reader.next_entry(&mut index).unwrap().is_none());
+    }
+
+    #[test]
+    fn describe_header() {
+        let header = EntryHeader {
+            checksum: 0xab,
+            width: 3,
+            height: 4,
+            format: 0x8058,
+            texture_format: 0,
+            pixel_type: 0x1401,
+            is_hires_tex: 0,
+            size: 48,
+        };
+        assert_eq!(
+            header.describe(),
+            "File header:\n\
+             \tchecksum: 0x00000000000000AB\n\
+             \twidth: 3\n\
+             \theight: 4\n\
+             \tformat: 0x8058\n\
+             \ttexture_format: 0\n\
+             \tpixel_type: 0x1401\n\
+             \tis_hires_tex: 0\n\
+             \tsize: 48\n\
+             \n"
+        );
+    }
+
+    #[test]
+    fn truncated_config() {
+        let mut reader = CacheReader::new(Cursor::new(&[1u8, 2, 3]));
+        assert!(matches!(
+            reader.read_config(),
+            Err(ReadError::Truncated {
+                what: "config header"
+            })
+        ));
+    }
+
+    #[test]
+    fn truncated_index_names_the_field() {
+        let input = cache(&[0xaa, 0xbb]);
+        let index_end = input.len();
+        let fields = [
+            (4, "index storage offset"),
+            (11, "index storage offset"),
+            (index_end - 20, "index storage size"),
+            (index_end - 16, "checksum"),
+            (index_end - 9, "checksum"),
+            (index_end - 8, "texture position"),
+            (index_end - 1, "texture position"),
+        ];
+
+        for (len, field) in fields {
+            let mut reader = CacheReader::new(Cursor::new(&input[..len]));
+            reader.read_config().unwrap();
+            let err = reader
+                .read_index()
+                .and_then(|mut index| reader.next_entry(&mut index))
+                .unwrap_err();
+            assert!(
+                matches!(err, ReadError::Truncated { what } if what == field),
+                "{len}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_header_names_the_field() {
+        let fields = [
+            (0, "file width"),
+            (3, "file width"),
+            (4, "file height"),
+            (8, "file format"),
+            (12, "file texture_format"),
+            (14, "file pixel_type"),
+            (16, "file is_hires_tex"),
+            (17, "filesize"),
+            (20, "filesize"),
+        ];
+        for (len, field) in fields {
+            let raw = raw_header(0);
+            let entry = IndexEntry::default();
+            let err = CacheReader::new(Cursor::new(&raw[..len]))
+                .read_header(&entry)
+                .unwrap_err();
+            assert!(
+                matches!(err, ReadError::Truncated { what } if what == field),
+                "{len}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_data() {
+        let mut input = raw_header(3);
+        input.extend([1, 2]);
+        let mut reader = CacheReader::new(Cursor::new(&input));
+        let header = reader.read_header(&IndexEntry::default()).unwrap();
+        let err = reader.read_data(header.size).unwrap_err();
+        assert!(matches!(
+            err,
+            ReadError::Truncated {
+                what: "file content"
+            }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "Failed to read file content: File stream ended too early"
+        );
+    }
+
+    #[test]
+    fn huge_size_is_not_preallocated() {
+        let mut input = raw_header(u32::MAX);
+        input.extend([1, 2, 3]);
+        let mut reader = CacheReader::new(Cursor::new(&input));
+        let header = reader.read_header(&IndexEntry::default()).unwrap();
+        assert!(matches!(
+            reader.read_data(header.size),
+            Err(ReadError::Truncated {
+                what: "file content"
+            })
+        ));
+    }
+
+    #[test]
+    fn data_larger_than_read_chunk() {
+        let size = READ_CHUNK * 2 + 7;
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut input = raw_header(size as u32);
+        input.extend(&data);
+
+        let mut reader = CacheReader::new(Cursor::new(&input));
+        let header = reader.read_header(&IndexEntry::default()).unwrap();
+        assert_eq!(reader.read_data(header.size).unwrap(), data);
+    }
+
+    /// Returns data in small pieces with interruptions in between.
+    struct Choppy<'a> {
+        data: Cursor<&'a [u8]>,
+        interrupt: bool,
+    }
+
+    impl Read for Choppy<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = buf.len().min(3);
+            self.data.read(&mut buf[..n])
+        }
+    }
+
+    impl Seek for Choppy<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.data.seek(pos)
+        }
+    }
+
+    #[test]
+    fn short_and_interrupted_reads() {
+        let input = cache(&[1, 2, 3, 4, 5]);
+        let mut reader = CacheReader::new(Choppy {
+            data: Cursor::new(&input),
+            interrupt: false,
+        });
+        reader.read_config().unwrap();
+        let mut index = reader.read_index().unwrap();
+        let entry = reader.next_entry(&mut index).unwrap().unwrap();
+        let header = reader.read_header(&entry).unwrap();
+        assert_eq!(reader.read_data(header.size).unwrap(), vec![1, 2, 3, 4, 5]);
+    }
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("broken"))
+        }
+    }
+
+    impl Seek for Failing {
+        fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+            Err(io::Error::other("no seek"))
+        }
+    }
+
+    #[test]
+    fn io_error() {
+        let err = CacheReader::new(Failing).read_config().unwrap_err();
+        assert!(matches!(
+            err,
+            ReadError::Io {
+                what: "config header",
+                ..
+            }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "Failed to read config header: Error while reading input: broken"
+        );
+    }
+
+    /// Fails to seek beyond the end of the data.
+    struct ShortSeek<'a>(Cursor<&'a [u8]>);
+
+    impl Read for ShortSeek<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for ShortSeek<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            match pos {
+                SeekFrom::Start(offset) if offset > self.0.get_ref().len() as u64 => {
+                    Err(io::Error::other("no seek"))
+                }
+                _ => self.0.seek(pos),
+            }
+        }
+    }
+
+    #[test]
+    fn index_seek_errors() {
+        let mut input = cache(&[0xaa, 0xbb]);
+        input[4..12].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut reader = CacheReader::new(ShortSeek(Cursor::new(&input)));
+        reader.read_config().unwrap();
+        assert_eq!(
+            reader.read_index().unwrap_err().to_string(),
+            "Failed to switch to storage index offset 0x1000: no seek"
+        );
+
+        let input = cache(&[0xaa, 0xbb]);
+        let mut reader = CacheReader::new(ShortSeek(Cursor::new(&input)));
+        reader.read_config().unwrap();
+        let mut index = reader.read_index().unwrap();
+        index.next = 0x2000;
+        assert_eq!(
+            reader.next_entry(&mut index).unwrap_err().to_string(),
+            "Failed to switch to storage index 0x2000: no seek"
+        );
+    }
+
+    #[test]
+    fn seek_error() {
+        let entry = IndexEntry {
+            checksum: 0,
+            texpos: 0x1234,
+        };
+        let err = CacheReader::new(Failing).read_header(&entry).unwrap_err();
+        assert!(matches!(
+            err,
+            ReadError::Seek {
+                what: "file position",
+                offset: 0x1234,
+                ..
+            }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "Failed to switch to file position 0x1234: no seek"
+        );
+    }
+}

@@ -188,3 +188,141 @@ pub fn describe(config: u32, input_type: InputType) -> String {
     out.push('\n');
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_bits_depend_on_type() {
+        let tex_bit = SMOOTH_FILTER_1;
+        let hires_bit = TILE_HIRESTEX;
+
+        assert_eq!(unknown_bits(tex_bit | hires_bit, InputType::Unknown), 0);
+        assert_eq!(unknown_bits(tex_bit | hires_bit, InputType::Tex), hires_bit);
+        assert_eq!(unknown_bits(tex_bit | hires_bit, InputType::Hires), tex_bit);
+        assert_eq!(unknown_bits(FILE_TEXCACHE, InputType::Tex), 0);
+        assert_eq!(unknown_bits(FILE_HIRESTEXCACHE, InputType::Hires), 0);
+    }
+
+    #[test]
+    fn never_used_bits_are_unknown() {
+        let unused = !(HIRES_BITS | TEX_BITS);
+        assert_eq!(unused, 0x8b00_f000);
+        for t in [InputType::Unknown, InputType::Hires, InputType::Tex] {
+            assert_eq!(unknown_bits(0xffff_ffff, t) & unused, unused);
+        }
+    }
+
+    #[test]
+    fn texstream_detection() {
+        assert!(!is_texstream(0));
+        assert!(!is_texstream(!FILE_CACHE_MASK));
+        assert!(is_texstream(FILE_TEXCACHE));
+        assert!(is_texstream(FILE_HIRESTEXCACHE));
+        assert!(is_texstream(FILE_CACHE_MASK));
+    }
+
+    #[test]
+    fn describe_tex() {
+        let config = GZ_TEXCACHE | X2SAI_ENHANCEMENT | SMOOTH_FILTER_1;
+        assert_eq!(
+            describe(config, InputType::Tex),
+            "Config Header:\n\
+             \ttxFilterMode: 1\n\
+             \ttxEnhancementMode: 3\n\
+             \ttxForce16bpp: False\n\
+             \ttxCacheCompression: True\n\
+             \tFileCache: memory cache\n\
+             \n"
+        );
+    }
+
+    #[test]
+    fn describe_hires() {
+        let config = RICE_HIRESTEXTURES | TILE_HIRESTEX | LET_TEXARTISTS_FLY | FILE_HIRESTEXCACHE;
+        assert_eq!(
+            describe(config, InputType::Hires),
+            "Config Header:\n\
+             \ttxHiresEnable: 1\n\
+             \tghq_hirs_tile: True\n\
+             \ttxForce16bpp: False\n\
+             \ttxCacheCompression: False\n\
+             \ttxHiresFullAlphaChannel: True\n\
+             \tFileCache: hirestexstream\n\
+             \n"
+        );
+    }
+
+    #[test]
+    fn describe_unknown_lists_everything() {
+        let text = describe(
+            FORCE16BPP_HIRESTEX | FORCE16BPP_TEX | FILE_TEXCACHE,
+            InputType::Unknown,
+        );
+        assert_eq!(text.lines().count(), 12);
+        assert!(text.contains(
+            "\ttxForce16bpp: True\n\ttxCacheCompression: False\n\ttxHiresFullAlphaChannel"
+        ));
+        assert!(text.contains(
+            "\ttxForce16bpp: True\n\ttxCacheCompression: False\n\tFileCache: texstream\n"
+        ));
+    }
+
+    #[test]
+    fn unsupported_values() {
+        let unsupported = |config, t| describe(config, t).matches(UNSUPPORTED).count();
+
+        assert_eq!(unsupported(GHQ_HIRESTEXTURES, InputType::Hires), 1);
+        assert_eq!(unsupported(JABO_HIRESTEXTURES, InputType::Hires), 1);
+        assert_eq!(unsupported(0x0000_0005, InputType::Tex), 1);
+        assert_eq!(unsupported(0x0000_0011, InputType::Tex), 1);
+        assert_eq!(unsupported(0x0000_0c00, InputType::Tex), 1);
+        assert_eq!(unsupported(0, InputType::Unknown), 0);
+    }
+
+    #[test]
+    fn filter_values() {
+        let expected = [
+            (NO_FILTER, "0"),
+            (SMOOTH_FILTER_1, "1"),
+            (SMOOTH_FILTER_2, "2"),
+            (SMOOTH_FILTER_3, "3"),
+            (SMOOTH_FILTER_4, "4"),
+            (SHARP_FILTER_1, "5"),
+            (SHARP_FILTER_2, "6"),
+        ];
+        for (bits, value) in expected {
+            assert_eq!(filter_str(bits), value, "filter {bits:#x}");
+        }
+    }
+
+    #[test]
+    fn enhancement_values() {
+        let expected = [
+            (NO_ENHANCEMENT, "0"),
+            (X2_ENHANCEMENT, "2"),
+            (X2SAI_ENHANCEMENT, "3"),
+            (HQ2X_ENHANCEMENT, "4"),
+            (HQ2XS_ENHANCEMENT, "5"),
+            (LQ2X_ENHANCEMENT, "6"),
+            (LQ2XS_ENHANCEMENT, "7"),
+            (HQ4X_ENHANCEMENT, "8"),
+            (BRZ2X_ENHANCEMENT, "9"),
+            (BRZ3X_ENHANCEMENT, "10"),
+            (BRZ4X_ENHANCEMENT, "11"),
+            (BRZ5X_ENHANCEMENT, "12"),
+        ];
+        for (bits, value) in expected {
+            assert_eq!(enhancement_str(bits), value, "enhancement {bits:#x}");
+        }
+    }
+
+    #[test]
+    fn file_cache_values() {
+        assert_eq!(file_cache_str(0), "memory cache");
+        assert_eq!(file_cache_str(FILE_TEXCACHE), "texstream");
+        assert_eq!(file_cache_str(FILE_HIRESTEXCACHE), "hirestexstream");
+        assert_eq!(file_cache_str(FILE_CACHE_MASK), "memory cache");
+    }
+}

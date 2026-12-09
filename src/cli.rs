@@ -104,3 +104,224 @@ where
         output: cli.output,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    /// Parse with an input file in front of `args`.
+    fn run(args: &[&str]) -> Args {
+        parse(["prog", "-i", "in"].into_iter().chain(args.iter().copied())).unwrap()
+    }
+
+    /// Parse with an input file in front of `args` and return the error.
+    fn err(args: &[&str]) -> ErrorKind {
+        parse(["prog", "-i", "in"].into_iter().chain(args.iter().copied()))
+            .unwrap_err()
+            .kind()
+    }
+
+    #[test]
+    fn cli_definition() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn defaults() {
+        assert_eq!(
+            run(&[]),
+            Args {
+                input: PathBuf::from("in"),
+                ..Args::default()
+            }
+        );
+        assert_eq!(Options::default().input_type, InputType::Unknown);
+    }
+
+    #[test]
+    fn input_is_required() {
+        let e = parse(["prog", "-v"]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(e.use_stderr());
+    }
+
+    #[test]
+    fn flags() {
+        for args in [
+            &["-v", "-e", "-b"][..],
+            &["--verbose", "--ignore-error", "--bitmapv5"],
+        ] {
+            let parsed = run(args);
+            assert_eq!(parsed.options.verbose, 1, "{args:?}");
+            assert!(parsed.options.ignore_error, "{args:?}");
+            assert!(parsed.options.bitmapv5, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn verbose_counts() {
+        assert_eq!(run(&["-vv"]).options.verbose, 2);
+        assert_eq!(run(&["-v", "--verbose", "-vv"]).options.verbose, 4);
+    }
+
+    #[test]
+    fn grouped_short_options() {
+        let args = run(&["-vbepNAME"]);
+        assert_eq!(args.options.verbose, 1);
+        assert!(args.options.bitmapv5);
+        assert!(args.options.ignore_error);
+        assert_eq!(args.options.prefix, b"NAME");
+    }
+
+    #[test]
+    fn option_arguments() {
+        for args in [
+            &["-p", "X"][..],
+            &["-pX"],
+            &["-p=X"],
+            &["--prefix", "X"],
+            &["--prefix=X"],
+            &["--pre=X"],
+        ] {
+            assert_eq!(run(args).options.prefix, b"X", "{args:?}");
+        }
+
+        assert_eq!(run(&["--prefix="]).options.prefix, b"");
+        assert_eq!(run(&["--prefix", "a=b"]).options.prefix, b"a=b");
+        assert_eq!(run(&["--prefix=a=b"]).options.prefix, b"a=b");
+    }
+
+    #[test]
+    fn values_may_start_with_dash() {
+        assert_eq!(run(&["-p", "-v"]).options.prefix, b"-v");
+        assert_eq!(run(&["-p", "-v"]).options.verbose, 0);
+        assert_eq!(run(&["-i", "-"]).input, PathBuf::from("-"));
+        assert_eq!(run(&["--output", "-x"]).output, Some(PathBuf::from("-x")));
+    }
+
+    #[test]
+    fn empty_file_names() {
+        assert_eq!(err(&["-i", ""]), ErrorKind::InvalidValue);
+        assert_eq!(err(&["--output="]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn last_option_wins() {
+        let args = run(&[
+            "-i",
+            "a",
+            "--input=b",
+            "-o",
+            "c",
+            "-p",
+            "x",
+            "-py",
+            "-t",
+            "tex",
+            "-thires",
+        ]);
+        assert_eq!(args.input, PathBuf::from("b"));
+        assert_eq!(args.output, Some(PathBuf::from("c")));
+        assert_eq!(args.options.prefix, b"y");
+        assert_eq!(args.options.input_type, InputType::Hires);
+    }
+
+    #[test]
+    fn input_type() {
+        assert_eq!(run(&["-t", "hires"]).options.input_type, InputType::Hires);
+        assert_eq!(run(&["-tTEX"]).options.input_type, InputType::Tex);
+        assert_eq!(
+            run(&["--type", "HiRes"]).options.input_type,
+            InputType::Hires
+        );
+        assert_eq!(run(&["--type=tex"]).options.input_type, InputType::Tex);
+    }
+
+    #[test]
+    fn type_does_not_set_prefix() {
+        let args = run(&["--type", "tex"]);
+        assert_eq!(args.options.input_type, InputType::Tex);
+        assert!(args.options.prefix.is_empty());
+    }
+
+    #[test]
+    fn invalid_type() {
+        assert_eq!(err(&["-t", "foo"]), ErrorKind::InvalidValue);
+        assert_eq!(err(&["-t", ""]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn help() {
+        // help needs no input file
+        for args in [&["-h"][..], &["--help"], &["--he"], &["-vh"]] {
+            let e = parse(std::iter::once("prog").chain(args.iter().copied())).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::DisplayHelp, "{args:?}");
+            assert!(!e.use_stderr());
+        }
+    }
+
+    #[test]
+    fn no_version_option() {
+        // --v and --ver must stay abbreviations of --verbose
+        assert_eq!(run(&["--v"]).options.verbose, 1);
+        assert_eq!(run(&["--ver"]).options.verbose, 1);
+        assert_eq!(err(&["-V"]), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn unknown_options() {
+        assert_eq!(err(&["-x"]), ErrorKind::UnknownArgument);
+        assert_eq!(err(&["-vx"]), ErrorKind::UnknownArgument);
+        assert_eq!(err(&["--foo"]), ErrorKind::UnknownArgument);
+        assert_eq!(err(&["--verbosee"]), ErrorKind::UnknownArgument);
+        assert!(parse(["prog", "-i", "in", "-x"]).unwrap_err().use_stderr());
+    }
+
+    #[test]
+    fn ambiguous_option() {
+        assert_eq!(err(&["--i", "x"]), ErrorKind::UnknownArgument);
+        assert_eq!(run(&["--in", "x"]).input, PathBuf::from("x"));
+        assert!(run(&["--ig"]).options.ignore_error);
+    }
+
+    #[test]
+    fn missing_argument() {
+        assert_eq!(err(&["-p"]), ErrorKind::InvalidValue);
+        assert_eq!(err(&["-vi"]), ErrorKind::InvalidValue);
+        assert_eq!(err(&["--prefix"]), ErrorKind::InvalidValue);
+        assert_eq!(err(&["--out"]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn unexpected_argument() {
+        assert_eq!(err(&["--verbose=1"]), ErrorKind::TooManyValues);
+        assert_eq!(err(&["--bitmapv5=1"]), ErrorKind::TooManyValues);
+    }
+
+    #[test]
+    fn positional_arguments() {
+        assert_eq!(err(&["file"]), ErrorKind::UnknownArgument);
+        assert_eq!(err(&["-"]), ErrorKind::UnknownArgument);
+        assert_eq!(err(&["-v", "--", "-v"]), ErrorKind::UnknownArgument);
+        assert_eq!(run(&["-v", "--"]).options.verbose, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_arguments() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let arg = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+
+        let args = parse([arg(b"prog"), arg(b"-iin"), arg(b"-p\xff\xfe")]).unwrap();
+        assert_eq!(args.options.prefix, b"\xff\xfe");
+
+        let args = parse([arg(b"prog"), arg(b"--input=\xff")]).unwrap();
+        assert_eq!(args.input.as_os_str().as_bytes(), b"\xff");
+
+        let args = parse([arg(b"prog"), arg(b"-iin"), arg(b"-o"), arg(b"\xff")]).unwrap();
+        assert_eq!(args.output.unwrap().as_os_str().as_bytes(), b"\xff");
+    }
+}
