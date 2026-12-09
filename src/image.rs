@@ -175,7 +175,7 @@ fn r5g5b5a1_to_argb(raw: u32) -> u32 {
 }
 
 fn r4g4b4a4_to_argb(raw: u32) -> u32 {
-    let mut r = (raw & 0xf000) >> 4;
+    let mut r = (raw & 0xf000) >> 8;
     r |= r >> 4;
     let mut g = (raw & 0x0f00) >> 4;
     g |= g >> 4;
